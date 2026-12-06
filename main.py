@@ -149,10 +149,17 @@ def main() -> None:
     )
     model_wrapper = XAIResNetModel()
 
+    bbox_dir = args.bbox_dir
+    if bbox_dir is None:
+        default_bbox_dir = Path(args.image_dir) / "bboxes"
+        if default_bbox_dir.exists() and any(default_bbox_dir.glob("*.xml")):
+            bbox_dir = str(default_bbox_dir)
+            print(f"Auto-detected XML bounding boxes in {bbox_dir}.")
+
     bbox_provider: BBoxProvider | None = None
-    if args.bbox_dir or args.bbox_json or args.auto_bbox:
+    if bbox_dir or args.bbox_json or args.auto_bbox:
         bbox_provider = BBoxProvider(
-            bbox_dir=args.bbox_dir,
+            bbox_dir=bbox_dir,
             bbox_json=args.bbox_json,
             use_detector_fallback=args.auto_bbox,
             detector_threshold=args.bbox_threshold,
