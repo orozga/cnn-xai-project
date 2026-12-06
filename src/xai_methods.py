@@ -247,30 +247,16 @@ def compute_gradcam(
     return cam_np, int(target_class_idx)
 
 
-def compute_anchor_gradcam(
-    model: Any,
-    input_batch: torch.Tensor,
-    target_class_idx: int | None = None,
+def _anchor_gradcam_from_tensors(
+    activations: torch.Tensor,
+    gradients: torch.Tensor,
+    target_h: int,
+    target_w: int,
     mad_k: float = 2.0,
     sim_power: float = 1.0,
     min_anchor_channels: int = 8,
-) -> tuple[np.ndarray, int]:
-    """Compute Anchor Grad-CAM using symmetric MAD-calibrated anchor and outlier filtering.
-
-    1. Selects dominant channels D (both positive and negative) via Median + MAD on
-       absolute channel contributions |alpha_k * mean(A_k)|.
-    2. Builds a 7x7 semantic anchor map M_anchor = ReLU(sum_{k in D} alpha_k * A_k),
-       preserving negative suppression channels so the anchor stays sharp and Adebayo-sensitive.
-    3. Measures spatial cosine similarity of every non-dominant positive channel A_j to M_anchor.
-    4. Discards positive non-dominant channels below the self-calibrated median similarity
-       as background/noise outliers, softly weights aligned supporting channels by similarity,
-       and retains negative channels for background suppression and full Adebayo sensitivity.
-    """
-    _, target_class_idx, activations, gradients = _extract_activations_and_gradients(
-        model, input_batch, target_class_idx=target_class_idx
-    )
-    _, _, h, w = input_batch.shape
-
+) -> tuple[np.ndarray, dict[str, int]]:
+    """Core Anchor Grad-CAM computation from pre-extracted layer4 activations & gradients."""
     weights_4d = torch.mean(gradients, dim=(2, 3), keepdim=True)
     weights = weights_4d.view(-1)
     act_2d = activations[0]  # (K, H_l, W_l)
@@ -282,8 +268,14 @@ def compute_anchor_gradcam(
     nonzero_mask = abs_contrib > 1e-12
     if int(nonzero_mask.sum().item()) == 0:
         cam = F.relu(torch.sum(weights_4d * activations, dim=1, keepdim=True))
-        cam_upsampled = F.interpolate(cam, size=(h, w), mode="bilinear", align_corners=False)
-        return _normalize_heatmap(cam_upsampled[0, 0].cpu().numpy()), int(target_class_idx)
+        cam_upsampled = F.interpolate(
+            cam, size=(target_h, target_w), mode="bilinear", align_corners=False
+        )
+        return _normalize_heatmap(cam_upsampled[0, 0].cpu().numpy()), {
+            "dominant_channels": 0,
+            "support_channels": 0,
+            "rejected_outliers": 0,
+        }
 
     nz_vals = abs_contrib[nonzero_mask]
     med = torch.median(nz_vals)
@@ -306,8 +298,14 @@ def compute_anchor_gradcam(
 
     if float(anchor_norm.item()) <= 1e-8:
         cam = F.relu(torch.sum(weights_4d * activations, dim=1, keepdim=True))
-        cam_upsampled = F.interpolate(cam, size=(h, w), mode="bilinear", align_corners=False)
-        return _normalize_heatmap(cam_upsampled[0, 0].cpu().numpy()), int(target_class_idx)
+        cam_upsampled = F.interpolate(
+            cam, size=(target_h, target_w), mode="bilinear", align_corners=False
+        )
+        return _normalize_heatmap(cam_upsampled[0, 0].cpu().numpy()), {
+            "dominant_channels": int(dominant_mask.sum().item()),
+            "support_channels": 0,
+            "rejected_outliers": 0,
+        }
 
     # Step 3: Compute spatial cosine similarity of every channel to the anchor map
     act_flat = act_2d.reshape(num_channels, -1)
@@ -323,6 +321,7 @@ def compute_anchor_gradcam(
         sim_threshold = torch.tensor(0.5, device=weights.device)
 
     support_pos_mask = (~dominant_mask) & (weights > 0) & (sims >= sim_threshold)
+    rejected_pos_mask = non_dom_pos & (~support_pos_mask)
     neg_mask = (~dominant_mask) & (weights < 0)
 
     filtered_weights = torch.zeros_like(weights)
@@ -333,13 +332,47 @@ def compute_anchor_gradcam(
     filtered_weights[neg_mask] = weights[neg_mask]
 
     cam = F.relu(
-        torch.sum(filtered_weights.view(1, num_channels, 1, 1) * activations, dim=1, keepdim=True)
+        torch.sum(
+            filtered_weights.view(1, num_channels, 1, 1) * activations,
+            dim=1,
+            keepdim=True,
+        )
     )
     cam_upsampled = F.interpolate(
-        cam, size=(h, w), mode="bilinear", align_corners=False
+        cam, size=(target_h, target_w), mode="bilinear", align_corners=False
     )
     cam_np = _normalize_heatmap(cam_upsampled[0, 0].cpu().numpy())
 
+    stats = {
+        "dominant_channels": int(dominant_mask.sum().item()),
+        "support_channels": int(support_pos_mask.sum().item()),
+        "rejected_outliers": int(rejected_pos_mask.sum().item()),
+    }
+    return cam_np, stats
+
+
+def compute_anchor_gradcam(
+    model: Any,
+    input_batch: torch.Tensor,
+    target_class_idx: int | None = None,
+    mad_k: float = 2.0,
+    sim_power: float = 1.0,
+    min_anchor_channels: int = 8,
+) -> tuple[np.ndarray, int]:
+    """Compute Anchor Grad-CAM using symmetric MAD-calibrated anchor and outlier filtering."""
+    _, target_class_idx, activations, gradients = _extract_activations_and_gradients(
+        model, input_batch, target_class_idx=target_class_idx
+    )
+    _, _, h, w = input_batch.shape
+    cam_np, _ = _anchor_gradcam_from_tensors(
+        activations,
+        gradients,
+        target_h=h,
+        target_w=w,
+        mad_k=mad_k,
+        sim_power=sim_power,
+        min_anchor_channels=min_anchor_channels,
+    )
     return cam_np, int(target_class_idx)
 
 
