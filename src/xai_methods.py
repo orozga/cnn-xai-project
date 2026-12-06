@@ -548,9 +548,8 @@ def plot_saliency_map(
     fig.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04)
 
     plt.tight_layout()
-    plt.savefig(save_path, dpi=300)
+    plt.savefig(save_path, dpi=150)
     plt.close(fig)
-    print(f"Visualization saved successfully to {save_path}")
 
 
 def plot_methods_comparison(
@@ -597,6 +596,5 @@ def plot_methods_comparison(
         ax.axis("off")
 
     plt.tight_layout()
-    plt.savefig(save_path, dpi=300)
+    plt.savefig(save_path, dpi=150)
     plt.close(fig)
-    print(f"Comparison visualization saved to {save_path}")

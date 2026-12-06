@@ -4,6 +4,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
+from tqdm import tqdm
 
 from src.bboxes import BBoxProvider
 from src.metrics import (
@@ -74,7 +75,7 @@ def run_comparative_pipeline(
     done_per_method: dict[str, dict[str, int]] = {m: {} for m in methods}
     done_comparison: dict[str, int] = {}
 
-    for image_path in paths:
+    for image_path in tqdm(paths, desc="Evaluating XAI", unit="img"):
         original_image, input_batch = load_and_preprocess_image(image_path)
         input_batch = input_batch.to(device)
 

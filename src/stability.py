@@ -28,6 +28,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageEnhance, ImageFilter
 from torchvision import transforms
+from tqdm import tqdm
 
 from src.metrics import (
     compute_cosine_similarity,
@@ -322,7 +323,9 @@ def run_stability_analysis(
 
     records_by_method: dict[str, list[dict[str, Any]]] = {m: [] for m in methods}
 
-    for img_idx, image_path in enumerate(paths):
+    for img_idx, image_path in enumerate(
+        tqdm(paths, desc="Stability analysis", unit="img")
+    ):
         orig_image, orig_batch = load_and_preprocess_image(image_path)
         orig_batch = orig_batch.to(device)
         orig_logits = model_wrapper.predict(orig_batch)

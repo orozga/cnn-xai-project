@@ -64,8 +64,9 @@ def compute_deletion_curve(
     steps: int = 20,
     device: torch.device | None = None,
     replacement: str = "constant",
+    batch_size: int = 64,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Compute Deletion Curve and Area Under Curve (AUC).
+    """Compute Deletion Curve and Area Under Curve (AUC) with batched GPU inference.
 
     Higher faithfulness corresponds to a LOWER Deletion AUC (rapid drop in confidence
     when most important pixels are masked).
@@ -96,30 +97,32 @@ def compute_deletion_curve(
     else:
         baseline = torch.zeros_like(input_tensor)
 
-    scores = []
-    fractions = []
+    scores: list[float] = []
+    fractions: list[float] = [0.0]
     modified_tensor = input_tensor.clone()
+    flat_modified = modified_tensor.view(1, 3, -1)
+    flat_baseline = baseline.view(1, 3, -1)
 
     with torch.no_grad():
-        init_prob = torch.softmax(model(modified_tensor), dim=1)[
-            0, target_class_idx
-        ].item()
-        scores.append(init_prob)
-        fractions.append(0.0)
-
-        flat_modified = modified_tensor.view(1, 3, -1)
-        flat_baseline = baseline.view(1, 3, -1)
+        pending_batch: list[torch.Tensor] = [modified_tensor.clone()]
 
         for s in range(1, steps + 1):
             idx_end = min(s * step_size, total_pixels)
             chunk = sorted_indices[(s - 1) * step_size : idx_end]
             flat_modified[:, :, chunk] = flat_baseline[:, :, chunk]
-
-            cur_prob = torch.softmax(model(modified_tensor), dim=1)[
-                0, target_class_idx
-            ].item()
-            scores.append(cur_prob)
             fractions.append(idx_end / total_pixels)
+            pending_batch.append(modified_tensor.clone())
+
+            if len(pending_batch) >= batch_size:
+                batch_tensor = torch.cat(pending_batch, dim=0)
+                probs = torch.softmax(model(batch_tensor), dim=1)[:, target_class_idx]
+                scores.extend(probs.detach().cpu().tolist())
+                pending_batch.clear()
+
+        if pending_batch:
+            batch_tensor = torch.cat(pending_batch, dim=0)
+            probs = torch.softmax(model(batch_tensor), dim=1)[:, target_class_idx]
+            scores.extend(probs.detach().cpu().tolist())
 
     scores_arr = np.array(scores)
     fractions_arr = np.array(fractions)
@@ -135,8 +138,9 @@ def compute_insertion_curve(
     target_class_idx: int,
     steps: int = 20,
     device: torch.device | None = None,
+    batch_size: int = 64,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Compute Insertion Curve and Area Under Curve (AUC).
+    """Compute Insertion Curve and Area Under Curve (AUC) with batched GPU inference.
 
     Higher faithfulness corresponds to a HIGHER Insertion AUC (rapid recovery of
     confidence when important pixels are restored from baseline).
@@ -163,26 +167,36 @@ def compute_insertion_curve(
 
     baseline = torch.zeros_like(input_tensor)
     canvas = baseline.clone()
+    flat_canvas = canvas.view(1, 3, -1)
+    flat_input = input_tensor.view(1, 3, -1)
 
-    probs = []
-    fractions_of_pixels = []
+    probs: list[float] = []
+    fractions_of_pixels: list[float] = [0.0]
 
     with torch.no_grad():
-        init_prob = torch.softmax(model(canvas), dim=1)[0, target_class_idx].item()
-        probs.append(init_prob)
-        fractions_of_pixels.append(0.0)
-
-        flat_canvas = canvas.view(1, 3, -1)
-        flat_input = input_tensor.view(1, 3, -1)
+        pending_batch: list[torch.Tensor] = [canvas.clone()]
 
         for s in range(1, steps + 1):
             idx_end = min(s * step_size, total_pixels)
             chunk = sorted_indices[(s - 1) * step_size : idx_end]
             flat_canvas[:, :, chunk] = flat_input[:, :, chunk]
-
-            cur_prob = torch.softmax(model(canvas), dim=1)[0, target_class_idx].item()
-            probs.append(cur_prob)
             fractions_of_pixels.append(idx_end / total_pixels)
+            pending_batch.append(canvas.clone())
+
+            if len(pending_batch) >= batch_size:
+                batch_tensor = torch.cat(pending_batch, dim=0)
+                batch_probs = torch.softmax(model(batch_tensor), dim=1)[
+                    :, target_class_idx
+                ]
+                probs.extend(batch_probs.detach().cpu().tolist())
+                pending_batch.clear()
+
+        if pending_batch:
+            batch_tensor = torch.cat(pending_batch, dim=0)
+            batch_probs = torch.softmax(model(batch_tensor), dim=1)[
+                :, target_class_idx
+            ]
+            probs.extend(batch_probs.detach().cpu().tolist())
 
     probs_arr = np.array(probs)
     fractions_arr = np.array(fractions_of_pixels)
