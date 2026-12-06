@@ -67,6 +67,8 @@ def save_metrics_summary(
     metric_names = (
         "deletion_auc",
         "insertion_auc",
+        "pointing_game_hit",
+        "energy_in_bbox",
         "gini",
         "normalized_entropy",
         "compute_time_sec",
@@ -86,6 +88,14 @@ def save_metrics_summary(
             sum(correct_flags) / len(correct_flags), 6
         )
 
+    bbox_count = sum(
+        1
+        for result in results
+        if result.get("energy_in_bbox") is not None
+    )
+    if bbox_count:
+        summary["bbox_image_count"] = bbox_count
+
     for metric_name in metric_names:
         values = [
             float(result[metric_name])
@@ -101,6 +111,7 @@ def save_metrics_summary(
             "std": round(math.sqrt(variance), 6),
             "minimum": round(min(values), 6),
             "maximum": round(max(values), 6),
+            "count": len(values),
         }
 
     destination = Path(output_path)
@@ -122,6 +133,7 @@ def _compute_win_rates(
     metric_directions = {
         "deletion_auc": False,
         "insertion_auc": True,
+        "energy_in_bbox": True,
         "gini": True,
         "normalized_entropy": False,
         "compute_time_sec": False,
@@ -140,6 +152,7 @@ def _compute_win_rates(
     win_counts: dict[str, dict[str, float]] = {
         method: {m: 0.0 for m in metric_directions} for method in results_by_method
     }
+    evaluated_counts: dict[str, int] = {m: 0 for m in metric_directions}
 
     for img_name in common_images:
         for metric_name, higher_is_better in metric_directions.items():
@@ -147,9 +160,11 @@ def _compute_win_rates(
                 method: float(records_by_method[method][img_name][metric_name])
                 for method in results_by_method
                 if metric_name in records_by_method[method][img_name]
+                and records_by_method[method][img_name][metric_name] is not None
             }
-            if not values:
+            if len(values) < 2:
                 continue
+            evaluated_counts[metric_name] += 1
             best_val = max(values.values()) if higher_is_better else min(values.values())
             winners = [
                 method
@@ -160,14 +175,16 @@ def _compute_win_rates(
             for winner in winners:
                 win_counts[winner][metric_name] += share
 
-    total_images = len(common_images)
     return {
         method: {
             metric_name: {
                 "wins": round(count, 2),
-                "win_rate_pct": round(100.0 * count / total_images, 2),
+                "win_rate_pct": round(
+                    100.0 * count / evaluated_counts[metric_name], 2
+                ),
             }
             for metric_name, count in metrics.items()
+            if evaluated_counts[metric_name] > 0
         }
         for method, metrics in win_counts.items()
     }
@@ -200,11 +217,30 @@ def save_comparison_report(
         encoding="utf-8",
     )
 
+    has_bbox_metrics = any(
+        "energy_in_bbox" in s.get("metrics", {}) or "pointing_game_hit" in s.get("metrics", {})
+        for s in summaries_by_method.values()
+    )
+
+    if has_bbox_metrics:
+        header = (
+            "| Metoda | Liczba obrazów | Deletion AUC (↓) | Insertion AUC (↑) | "
+            "Pointing Game (↑) | Energy in BBox (↑) | Gini Index (↑) | "
+            "Znorm. Entropia (↓) | Śr. czas [s] |"
+        )
+        sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+    else:
+        header = (
+            "| Metoda | Liczba obrazów | Deletion AUC (↓) | Insertion AUC (↑) | "
+            "Gini Index (↑) | Znorm. Entropia (↓) | Śr. czas [s] |"
+        )
+        sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |"
+
     lines = [
-        "# Raport Porównawczy Metod XAI (Faza I i Faza II)",
+        "# Raport Porównawczy Metod XAI",
         "",
-        "| Metoda | Liczba obrazów | Deletion AUC (↓) | Insertion AUC (↑) | Gini Index (↑) | Znorm. Entropia (↓) | Śr. czas [s] |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        header,
+        sep,
     ]
 
     def _fmt_metric(metrics_dict: dict, m_name: str) -> str:
@@ -213,15 +249,32 @@ def save_comparison_report(
             return "-"
         return f"{entry['mean']:.4f} ± {entry['std']:.4f}"
 
+    def _fmt_pct_metric(metrics_dict: dict, m_name: str) -> str:
+        entry = metrics_dict.get(m_name)
+        if not entry:
+            return "-"
+        return f"{entry['mean'] * 100:.1f}%"
+
     for method, summary in summaries_by_method.items():
         count = summary.get("image_count", 0)
         metrics = summary.get("metrics", {})
 
-        lines.append(
-            f"| **{method}** | {count} | {_fmt_metric(metrics, 'deletion_auc')} | "
-            f"{_fmt_metric(metrics, 'insertion_auc')} | {_fmt_metric(metrics, 'gini')} | "
-            f"{_fmt_metric(metrics, 'normalized_entropy')} | {_fmt_metric(metrics, 'compute_time_sec')} |"
-        )
+        if has_bbox_metrics:
+            lines.append(
+                f"| **{method}** | {count} | {_fmt_metric(metrics, 'deletion_auc')} | "
+                f"{_fmt_metric(metrics, 'insertion_auc')} | "
+                f"{_fmt_pct_metric(metrics, 'pointing_game_hit')} | "
+                f"{_fmt_metric(metrics, 'energy_in_bbox')} | "
+                f"{_fmt_metric(metrics, 'gini')} | "
+                f"{_fmt_metric(metrics, 'normalized_entropy')} | "
+                f"{_fmt_metric(metrics, 'compute_time_sec')} |"
+            )
+        else:
+            lines.append(
+                f"| **{method}** | {count} | {_fmt_metric(metrics, 'deletion_auc')} | "
+                f"{_fmt_metric(metrics, 'insertion_auc')} | {_fmt_metric(metrics, 'gini')} | "
+                f"{_fmt_metric(metrics, 'normalized_entropy')} | {_fmt_metric(metrics, 'compute_time_sec')} |"
+            )
 
     acc_values = [
         s["top1_accuracy"]
@@ -237,20 +290,39 @@ def save_comparison_report(
         )
 
     if win_rates:
+        wr_has_eb = any("energy_in_bbox" in m_wr for m_wr in win_rates.values())
         lines.extend(
             [
                 "",
                 "## Procentowe zwycięstwa w poszczególnych metrykach (Win Rate %)",
                 "",
-                "| Metoda | Deletion AUC (↓) | Insertion AUC (↑) | Gini Index (↑) | Znorm. Entropia (↓) | Czas [s] (↓) |",
-                "| :--- | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
+        if wr_has_eb:
+            lines.extend(
+                [
+                    "| Metoda | Deletion AUC (↓) | Insertion AUC (↑) | Energy in BBox (↑) | Gini Index (↑) | Znorm. Entropia (↓) | Czas [s] (↓) |",
+                    "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "| Metoda | Deletion AUC (↓) | Insertion AUC (↑) | Gini Index (↑) | Znorm. Entropia (↓) | Czas [s] (↓) |",
+                    "| :--- | :---: | :---: | :---: | :---: | :---: |",
+                ]
+            )
         for method, method_wr in win_rates.items():
+            eb_cell = (
+                f"{method_wr['energy_in_bbox']['win_rate_pct']:.1f}% | "
+                if wr_has_eb and "energy_in_bbox" in method_wr
+                else ("- | " if wr_has_eb else "")
+            )
             lines.append(
                 f"| **{method}** | "
                 f"{method_wr['deletion_auc']['win_rate_pct']:.1f}% | "
                 f"{method_wr['insertion_auc']['win_rate_pct']:.1f}% | "
+                f"{eb_cell}"
                 f"{method_wr['gini']['win_rate_pct']:.1f}% | "
                 f"{method_wr['normalized_entropy']['win_rate_pct']:.1f}% | "
                 f"{method_wr['compute_time_sec']['win_rate_pct']:.1f}% |"

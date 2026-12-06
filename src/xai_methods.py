@@ -1,10 +1,12 @@
 import time
+from collections.abc import Sequence
 from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
+from matplotlib import patches
 from PIL import Image
 from torch import nn
 
@@ -484,7 +486,32 @@ def explain_image(
     }
 
 
-def plot_saliency_map(original_img, saliency_map, title, save_path):
+def _draw_bboxes_on_axis(
+    ax: plt.Axes,
+    bboxes: Sequence[tuple[int, int, int, int]] | None,
+) -> None:
+    if not bboxes:
+        return
+    for xmin, ymin, xmax, ymax in bboxes:
+        rect = patches.Rectangle(
+            (xmin, ymin),
+            xmax - xmin,
+            ymax - ymin,
+            linewidth=1.6,
+            edgecolor="lime",
+            facecolor="none",
+            linestyle="--",
+        )
+        ax.add_patch(rect)
+
+
+def plot_saliency_map(
+    original_img,
+    saliency_map,
+    title,
+    save_path,
+    bboxes: Sequence[tuple[int, int, int, int]] | None = None,
+):
     """Visualize the original image, pure heatmap, and the blended
 
     overlay side by side, perfectly aligned to original image dimensions.
@@ -492,6 +519,7 @@ def plot_saliency_map(original_img, saliency_map, title, save_path):
     fig, axes = plt.subplots(1, 3, figsize=(15, 5))
 
     axes[0].imshow(original_img)
+    _draw_bboxes_on_axis(axes[0], bboxes)
     axes[0].axis("off")
     axes[0].set_title("Original Image")
 
@@ -505,6 +533,7 @@ def plot_saliency_map(original_img, saliency_map, title, save_path):
     saliency_resized_np = np.array(saliency_resized) / 255.0
 
     im1 = axes[1].imshow(saliency_resized_np, cmap="hot", vmin=0.0, vmax=1.0)
+    _draw_bboxes_on_axis(axes[1], bboxes)
     axes[1].axis("off")
     axes[1].set_title("Pure Heatmap")
     fig.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.04)
@@ -513,6 +542,7 @@ def plot_saliency_map(original_img, saliency_map, title, save_path):
     im2 = axes[2].imshow(
         saliency_resized_np, cmap="hot", alpha=0.6, vmin=0.0, vmax=1.0
     )
+    _draw_bboxes_on_axis(axes[2], bboxes)
     axes[2].axis("off")
     axes[2].set_title(title)
     fig.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04)
@@ -529,12 +559,14 @@ def plot_methods_comparison(
     class_name: str,
     class_idx: int,
     save_path: str,
+    bboxes: Sequence[tuple[int, int, int, int]] | None = None,
 ) -> None:
     """Plot original image alongside heatmaps/overlays for all evaluated XAI methods."""
     num_methods = len(explanations)
     fig, axes = plt.subplots(1, num_methods + 1, figsize=(4 * (num_methods + 1), 4.5))
 
     axes[0].imshow(original_img)
+    _draw_bboxes_on_axis(axes[0], bboxes)
     axes[0].set_title(f"Original\n{class_name} ({class_idx})")
     axes[0].axis("off")
 
@@ -549,12 +581,15 @@ def plot_methods_comparison(
 
         ax.imshow(original_img)
         ax.imshow(resized, cmap="jet", alpha=0.55, vmin=0.0, vmax=1.0)
+        _draw_bboxes_on_axis(ax, bboxes)
         label = METHOD_LABELS.get(method_key, method_key)
         subtitle_parts = []
         if "deletion_auc" in info:
             subtitle_parts.append(f"Del:{info['deletion_auc']:.2f}")
         if "insertion_auc" in info:
             subtitle_parts.append(f"Ins:{info['insertion_auc']:.2f}")
+        if info.get("energy_in_bbox") is not None:
+            subtitle_parts.append(f"EB:{info['energy_in_bbox']:.2f}")
         if "compute_time_sec" in info:
             subtitle_parts.append(f"{info['compute_time_sec']:.2f}s")
         subtitle = " | ".join(subtitle_parts)
