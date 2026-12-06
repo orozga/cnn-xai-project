@@ -11,7 +11,7 @@ IMAGENETTE_URL = "https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz
 IMAGEWOOF_URL = "https://s3.amazonaws.com/fast-ai-imageclas/imagewoof2-320.tgz"
 
 IMAGENET_VAL_BBOX_URL = (
-    "https://image-net.org/data/ILSVRC/2012/ILSVRC2012_bbox_val_v3.tgz"
+    "https://huggingface.co/datasets/satabios/imagenet_val/resolve/main/ILSVRC2012_bbox_val_v3.tgz"
 )
 IMAGENET_SYNSET_BBOX_URL = (
     "https://image-net.org/data/bboxes_annotations.tar.gz"
@@ -225,6 +225,7 @@ def download_and_extract_dataset(
     num_samples: int = 500,
     split: str = "val",
     keep_archive: bool = False,
+    only_ilsvrc_val: bool = False,
 ) -> dict[str, dict]:
     """Download and extract a stratified sample from Imagenette or ImageWoof."""
     dataset_key = dataset.lower().strip()
@@ -249,7 +250,10 @@ def download_and_extract_dataset(
         urllib.request.urlretrieve(config["url"], archive_path)
         print("Download complete!")
 
-    print(f"Extracting stratified sample across {dataset_key} classes ({split})...")
+    filter_note = " [ILSVRC2012_val_* only]" if only_ilsvrc_val else ""
+    print(
+        f"Extracting stratified sample across {dataset_key} classes ({split}){filter_note}..."
+    )
     synsets = list(synset_map.keys())
     num_classes = len(synsets)
     base_per_class = num_samples // num_classes
@@ -280,6 +284,8 @@ def download_and_extract_dataset(
                 continue
 
             file_name = parts[-1]
+            if only_ilsvrc_val and not file_name.startswith("ILSVRC2012_val_"):
+                continue
             target_filename = destination / file_name
 
             f_in = tar.extractfile(member)
@@ -373,6 +379,11 @@ def parse_args() -> argparse.Namespace:
         help="Dataset split to sample from.",
     )
     parser.add_argument(
+        "--only-ilsvrc-val",
+        action="store_true",
+        help="Extract only ILSVRC2012_val_*.JPEG images (100%% coverage with ILSVRC2012_bbox_val_v3.tgz).",
+    )
+    parser.add_argument(
         "--download-bboxes",
         action="store_true",
         help="Also download and extract matching official ImageNet XML bounding boxes into <output-dir>/bboxes.",
@@ -419,6 +430,7 @@ if __name__ == "__main__":
             num_samples=args.num_samples,
             split=args.split,
             keep_archive=args.keep_archive,
+            only_ilsvrc_val=args.only_ilsvrc_val,
         )
 
     if args.download_bboxes or args.bboxes_only:
