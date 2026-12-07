@@ -244,7 +244,7 @@ def main() -> None:
                     image_path,
                     sanity_output,
                     method=method_key,
-                    scorecam_max_channels=args.scorecam_max_channels or 128,
+                    scorecam_max_channels=args.scorecam_max_channels,
                 )
 
     model_wrapper.remove_hooks()

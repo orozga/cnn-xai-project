@@ -249,7 +249,7 @@ def run_sanity_check(
     image_path: str | Path,
     output_path: str | Path,
     method: str = "saliency",
-    scorecam_max_channels: int | None = 128,
+    scorecam_max_channels: int | None = None,
 ) -> None:
     from src.model import XAIResNetModel
 

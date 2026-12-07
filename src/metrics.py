@@ -107,7 +107,7 @@ def compute_deletion_curve(
         pending_batch: list[torch.Tensor] = [modified_tensor.clone()]
 
         for s in range(1, steps + 1):
-            idx_end = min(s * step_size, total_pixels)
+            idx_end = total_pixels if s == steps else min(s * step_size, total_pixels)
             chunk = sorted_indices[(s - 1) * step_size : idx_end]
             flat_modified[:, :, chunk] = flat_baseline[:, :, chunk]
             fractions.append(idx_end / total_pixels)
@@ -177,7 +177,7 @@ def compute_insertion_curve(
         pending_batch: list[torch.Tensor] = [canvas.clone()]
 
         for s in range(1, steps + 1):
-            idx_end = min(s * step_size, total_pixels)
+            idx_end = total_pixels if s == steps else min(s * step_size, total_pixels)
             chunk = sorted_indices[(s - 1) * step_size : idx_end]
             flat_canvas[:, :, chunk] = flat_input[:, :, chunk]
             fractions_of_pixels.append(idx_end / total_pixels)
