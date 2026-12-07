@@ -16,6 +16,8 @@ AVAILABLE_METHODS: tuple[str, ...] = (
     "integrated_gradients",
     "gradcam",
     "anchor_gradcam",
+    "anchor_gradcam_beta",
+    "anchor_gradcam_local",
     "guided_gradcam",
     "gradcam_pp",
     "scorecam",
@@ -27,6 +29,8 @@ METHOD_LABELS: dict[str, str] = {
     "integrated_gradients": "Integrated Gradients",
     "gradcam": "Grad-CAM",
     "anchor_gradcam": "Anchor Grad-CAM",
+    "anchor_gradcam_beta": "Anchor Grad-CAM (β-Grad)",
+    "anchor_gradcam_local": "Anchor Grad-CAM (Local)",
     "guided_gradcam": "Guided Grad-CAM",
     "gradcam_pp": "Grad-CAM++",
     "scorecam": "Score-CAM",
@@ -252,8 +256,8 @@ def _anchor_gradcam_from_tensors(
     gradients: torch.Tensor,
     target_h: int,
     target_w: int,
-    mad_k: float = 2.0,
-    sim_power: float = 1.0,
+    mad_k: float = 5.0,
+    sim_power: float = 2.0,
     min_anchor_channels: int = 8,
 ) -> tuple[np.ndarray, dict[str, int]]:
     """Core Anchor Grad-CAM computation from pre-extracted layer4 activations & gradients."""
@@ -355,8 +359,8 @@ def compute_anchor_gradcam(
     model: Any,
     input_batch: torch.Tensor,
     target_class_idx: int | None = None,
-    mad_k: float = 2.0,
-    sim_power: float = 1.0,
+    mad_k: float = 5.0,
+    sim_power: float = 2.0,
     min_anchor_channels: int = 8,
 ) -> tuple[np.ndarray, int]:
     """Compute Anchor Grad-CAM using symmetric MAD-calibrated anchor and outlier filtering."""
@@ -374,6 +378,151 @@ def compute_anchor_gradcam(
         min_anchor_channels=min_anchor_channels,
     )
     return cam_np, int(target_class_idx)
+
+
+def compute_anchor_gradcam_beta(
+    model: Any,
+    input_batch: torch.Tensor,
+    target_class_idx: int | None = None,
+    mad_k: float = 5.0,
+    sim_power: float = 2.0,
+    beta: float = 0.5,
+    min_anchor_channels: int = 8,
+) -> tuple[np.ndarray, int]:
+    """Compute Anchor Grad-CAM modulated by unguided input gradients with continuity weight beta.
+
+    M = norm(M_anchor * (beta + (1 - beta) * S_grad))
+    Runs in a single forward+backward pass; preserves object body for Insertion AUC & stability
+    while sharpening top discriminative pixels for Deletion AUC, passing Adebayo sanity checks.
+    """
+    raw_model = _unwrap_model(model)
+    raw_model.eval()
+    device = next(raw_model.parameters()).device
+    x = input_batch.clone().detach().to(device).requires_grad_(True)
+    _, _, h, w = x.shape
+
+    captured: dict[str, torch.Tensor] = {}
+
+    def fwd_hook(module, inp, out):
+        captured["activations"] = out
+
+    def bwd_hook(module, grad_in, grad_out):
+        captured["gradients"] = grad_out[0]
+
+    target_layer = raw_model.layer4
+    h_fwd = target_layer.register_forward_hook(fwd_hook)
+    h_bwd = target_layer.register_full_backward_hook(bwd_hook)
+
+    try:
+        output = raw_model(x)
+        if target_class_idx is None:
+            target_class_idx = int(output.argmax(dim=1).item())
+
+        raw_model.zero_grad()
+        score = output[0, target_class_idx]
+        score.backward()
+
+        activations = captured["activations"].detach()
+        gradients = captured["gradients"].detach()
+        assert x.grad is not None
+        input_grad = x.grad.detach().abs()
+        saliency_2d, _ = torch.max(input_grad, dim=1)
+        s_grad = _normalize_heatmap(saliency_2d[0].cpu().numpy())
+    finally:
+        h_fwd.remove()
+        h_bwd.remove()
+
+    anchor_map, _ = _anchor_gradcam_from_tensors(
+        activations,
+        gradients,
+        target_h=h,
+        target_w=w,
+        mad_k=mad_k,
+        sim_power=sim_power,
+        min_anchor_channels=min_anchor_channels,
+    )
+    modulated = anchor_map * (beta + (1.0 - beta) * s_grad)
+    return _normalize_heatmap(modulated), int(target_class_idx)
+
+
+def compute_anchor_gradcam_local(
+    model: Any,
+    input_batch: torch.Tensor,
+    target_class_idx: int | None = None,
+    mad_k: float = 5.0,
+    sim_power: float = 2.0,
+    min_anchor_channels: int = 8,
+) -> tuple[np.ndarray, int]:
+    """Compute Anchor Grad-CAM using element-wise local gradients (G * A) inside anchor-filtered channels."""
+    _, target_class_idx, activations, gradients = _extract_activations_and_gradients(
+        model, input_batch, target_class_idx=target_class_idx
+    )
+    _, _, h, w = input_batch.shape
+
+    weights = torch.mean(gradients, dim=(2, 3)).view(-1)
+    act_2d = activations[0]  # (K, H_l, W_l)
+    num_channels = act_2d.shape[0]
+
+    channel_contrib = weights * act_2d.mean(dim=(1, 2))
+    abs_contrib = torch.abs(channel_contrib)
+    nonzero_mask = abs_contrib > 1e-12
+    if int(nonzero_mask.sum().item()) == 0:
+        cam = F.relu(torch.sum(gradients * activations, dim=1, keepdim=True))
+        cam_upsampled = F.interpolate(cam, size=(h, w), mode="bilinear", align_corners=False)
+        return _normalize_heatmap(cam_upsampled[0, 0].cpu().numpy()), int(target_class_idx)
+
+    nz_vals = abs_contrib[nonzero_mask]
+    med = torch.median(nz_vals)
+    mad = torch.median(torch.abs(nz_vals - med))
+    dom_threshold = med + mad_k * 1.4826 * mad
+    dominant_mask = abs_contrib >= dom_threshold
+
+    if int(dominant_mask.sum().item()) < min_anchor_channels:
+        k_fallback = min(min_anchor_channels, int(nonzero_mask.sum().item()))
+        top_idx = torch.topk(abs_contrib, k=k_fallback).indices
+        dominant_mask = torch.zeros(num_channels, dtype=torch.bool, device=weights.device)
+        dominant_mask[top_idx] = True
+
+    dom_weights = weights[dominant_mask].view(-1, 1, 1)
+    anchor_map = F.relu(torch.sum(dom_weights * act_2d[dominant_mask], dim=0))
+    anchor_vec = anchor_map.reshape(-1)
+    anchor_norm = torch.norm(anchor_vec)
+
+    if float(anchor_norm.item()) <= 1e-8:
+        cam = F.relu(torch.sum(gradients * activations, dim=1, keepdim=True))
+        cam_upsampled = F.interpolate(cam, size=(h, w), mode="bilinear", align_corners=False)
+        return _normalize_heatmap(cam_upsampled[0, 0].cpu().numpy()), int(target_class_idx)
+
+    act_flat = act_2d.reshape(num_channels, -1)
+    act_norms = torch.norm(act_flat, dim=1)
+    sims = torch.clamp((act_flat @ anchor_vec) / (act_norms * anchor_norm + 1e-8), 0.0, 1.0)
+
+    non_dom_pos = (~dominant_mask) & (act_norms > 1e-8) & (weights > 0)
+    sim_threshold = (
+        torch.median(sims[non_dom_pos])
+        if int(non_dom_pos.sum().item()) > 0
+        else torch.tensor(0.5, device=weights.device)
+    )
+
+    support_pos_mask = (~dominant_mask) & (weights > 0) & (sims >= sim_threshold)
+    neg_mask = (~dominant_mask) & (weights < 0)
+
+    channel_gate = torch.zeros_like(weights)
+    channel_gate[dominant_mask] = 1.0
+    channel_gate[support_pos_mask] = sims[support_pos_mask] ** sim_power
+    channel_gate[neg_mask] = 1.0
+
+    local_cam = F.relu(
+        torch.sum(
+            channel_gate.view(1, num_channels, 1, 1) * gradients * activations,
+            dim=1,
+            keepdim=True,
+        )
+    )
+    cam_upsampled = F.interpolate(
+        local_cam, size=(h, w), mode="bilinear", align_corners=False
+    )
+    return _normalize_heatmap(cam_upsampled[0, 0].cpu().numpy()), int(target_class_idx)
 
 
 def compute_guided_gradcam(
@@ -594,8 +743,25 @@ def explain_image(
             model,
             input_batch,
             target_class_idx=target_class_idx,
-            mad_k=kwargs.get("anchor_mad_k", 2.0),
-            sim_power=kwargs.get("anchor_sim_power", 1.0),
+            mad_k=kwargs.get("anchor_mad_k", 5.0),
+            sim_power=kwargs.get("anchor_sim_power", 2.0),
+        )
+    elif method_key == "anchor_gradcam_beta":
+        heatmap, class_idx = compute_anchor_gradcam_beta(
+            model,
+            input_batch,
+            target_class_idx=target_class_idx,
+            mad_k=kwargs.get("anchor_mad_k", 5.0),
+            sim_power=kwargs.get("anchor_sim_power", 2.0),
+            beta=kwargs.get("anchor_beta", 0.5),
+        )
+    elif method_key == "anchor_gradcam_local":
+        heatmap, class_idx = compute_anchor_gradcam_local(
+            model,
+            input_batch,
+            target_class_idx=target_class_idx,
+            mad_k=kwargs.get("anchor_mad_k", 5.0),
+            sim_power=kwargs.get("anchor_sim_power", 2.0),
         )
     elif method_key == "guided_gradcam":
         heatmap, class_idx = compute_guided_gradcam(
